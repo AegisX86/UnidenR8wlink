@@ -117,7 +117,7 @@ class Telemetry:
     heading: str | None = None        # N, NE, E, SE, S, SW, W, NW
     speed: int | None = None          # mph
     altitude: int | None = None       # feet
-    gps_status: str | None = None     # "C" = connected
+    gps_status: str | None = None     # "C" = connected, "D" = disconnected
     warning: str | None = None
     scan_count: int | None = None
     wifi: str | None = None
@@ -155,7 +155,8 @@ def parse_telemetry(payload: str | bytes | bytearray) -> Telemetry:
     gps = _at(fields, 2)
     if gps and gps != "0":
         g = gps.split(",")
-        t.heading = _at(g, 0)
+        heading = _at(g, 0)
+        t.heading = heading if heading != "0" else None
         t.speed = _int(_at(g, 1))
         t.altitude = _int(_at(g, 2))
         t.gps_status = _at(g, 3)
@@ -181,7 +182,7 @@ class Alert:
     Trust the packets, not the variable names.
     """
     band: str = ""                     # K, KA, X, LASER, MRCD, MRCT, RT3, ...
-    strength: int | None = None        # 1-8, the bars on the display
+    strength: int | None = None        # 0-8, the bars on the display (0 seen briefly on decay)
     raw_signal: int | None = None      # finer-grained strength, see notes
     frequency_ghz: float | None = None # None for LASER and Gatso
     laser_gun: str | None = None       # set only when band == "LASER"
@@ -296,7 +297,9 @@ def parse_poi(payload: bytes | bytearray) -> list[Poi]:
             break
 
         record = data[i:i + length]
-        # Byte 1 is unknown and ignored; coordinates start at byte 2.
+        # Byte 1 is the TLV payload length (total record length minus 2 header bytes).
+        if record[1] != length - 2:
+            break
         lat, lon = struct.unpack(">ff", record[2:10])
         out.append(Poi(
             kind=POI_KINDS[kind],
@@ -309,3 +312,32 @@ def parse_poi(payload: bytes | bytearray) -> list[Poi]:
         i += length
 
     return out
+
+
+# --------------------------------------------------------------------------
+# Command responses (5987b4ef)
+# --------------------------------------------------------------------------
+
+@dataclass
+class CommandResponse:
+    """One response or state confirmation from 5987b4ef.
+
+    Valid BTreq commands typically emit `RDrespACK` followed within ~5-20 ms
+    by an `RDrpt<CMD>:<args>` confirmation frame (e.g. `RDrptMUTE:1=1` or
+    `RDrptMMEM:1=0,24115`). Rejected commands emit `RDrespNAK`.
+    """
+    ack: bool | None = None          # True for RDrespACK, False for RDrespNAK, None for RDrpt
+    report: str | None = None        # Full RDrpt... string when present
+    raw: str = ""
+
+
+def parse_command_response(payload: str | bytes | bytearray) -> CommandResponse:
+    """Parse an ASCII notification from the command response characteristic."""
+    text = _text(payload)
+    if text == "RDrespACK":
+        return CommandResponse(ack=True, raw=text)
+    if text == "RDrespNAK":
+        return CommandResponse(ack=False, raw=text)
+    if text.startswith("RDrpt"):
+        return CommandResponse(report=text, raw=text)
+    return CommandResponse(raw=text)

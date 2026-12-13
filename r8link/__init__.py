@@ -28,12 +28,14 @@ from .client import (
 from .errors import NotPairedError, R8Error, WritesDisabledError
 from .protocol import (
     Alert,
+    CommandResponse,
     LASER_GUNS,
     MUTE_STATUS,
     Poi,
     PoiAlert,
     Telemetry,
     parse_alerts,
+    parse_command_response,
     parse_poi,
     parse_telemetry,
 )
@@ -42,8 +44,8 @@ __version__ = "0.1.0"
 
 __all__ = [
     "R8W", "Update", "Command", "DeviceInfo",
-    "Telemetry", "Alert", "Poi", "PoiAlert",
-    "parse_telemetry", "parse_alerts", "parse_poi",
+    "Telemetry", "Alert", "Poi", "PoiAlert", "CommandResponse",
+    "parse_telemetry", "parse_alerts", "parse_poi", "parse_command_response",
     "LASER_GUNS", "MUTE_STATUS",
     "R8Error", "NotPairedError", "WritesDisabledError",
     "TELEMETRY_UUID", "ALERT_UUID", "POI_UUID",
