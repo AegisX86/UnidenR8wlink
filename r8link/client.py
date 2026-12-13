@@ -22,7 +22,16 @@ from bleak.backends.device import BLEDevice
 from bleak.exc import BleakDeviceNotFoundError
 
 from .errors import NotPairedError, R8Error, WritesDisabledError
-from .protocol import Alert, Poi, Telemetry, parse_alerts, parse_poi, parse_telemetry
+from .protocol import (
+    Alert,
+    CommandResponse,
+    Poi,
+    Telemetry,
+    parse_alerts,
+    parse_command_response,
+    parse_poi,
+    parse_telemetry,
+)
 
 # --------------------------------------------------------------------------
 # Characteristic UUIDs. Exported because you will want them for poking at
@@ -41,12 +50,11 @@ SOFTWARE_UUID  = "00002a28-0000-1000-8000-00805f9b34fb"
 
 
 class Command:
-    """Write commands, straight out of the app's Constant.java.
+    """Write commands sent as plain UTF-8 ASCII (no trailing CR/LF) to 2c86686a.
 
-    UNTESTED. Every one of these. I only ever implemented reading, and I
-    am not debugging a bricked $900 radar detector. They are here because
-    leaving them out would be worse documentation, not because I vouch
-    for them.
+    MUTE, UNMUTE, and add_mute_memory(freq_ghz) (`BTreqMMEM:1,<freqMhzInt>`)
+    are hardware-verified via R/Tach HCI snoop captures. Other entries come
+    from Constant.java and remain unverified on hardware.
     """
     MUTE = "BTreqMUTE:1"
     UNMUTE = "BTreqMUTE:0"
@@ -55,6 +63,11 @@ class Command:
     ADD_USER_MARK = "BTreqUMRK:1"
     DELETE_USER_MARK = "BTreqUMRK:0"
     DELETE_RED_LIGHT_CAMERA = "BTreqRLCD:0"
+
+    @staticmethod
+    def add_mute_memory(freq_ghz: float) -> str:
+        """Build `BTreqMMEM:1,<freqMhzInt>` (e.g. 24.115 -> 'BTreqMMEM:1,24115')."""
+        return f"BTreqMMEM:1,{round(freq_ghz * 1000)}"
 
 
 @dataclass
@@ -65,13 +78,14 @@ class DeviceInfo:
 
 @dataclass
 class Update:
-    """Something arrived. `kind` is "telemetry" or "alerts"; the matching
-    field is filled in and the other is None. The client's .telemetry and
-    .alerts properties always hold the latest of both, so a redraw loop
-    can ignore the payload entirely and just use the tick."""
+    """Something arrived. `kind` is "telemetry", "alerts", or "poi" (when
+    subscribe_poi=True); the matching field is filled in and the others are
+    None. The client's .telemetry, .alerts, and .pois properties always hold
+    the latest state."""
     kind: str
     telemetry: Telemetry | None = None
     alerts: list[Alert] | None = None
+    pois: list[Poi] | None = None
 
 
 class R8W:
@@ -99,15 +113,19 @@ class R8W:
         *,
         timeout: float = 20.0,
         allow_writes: bool = False,
+        subscribe_poi: bool = False,
         queue_size: int = 64,
     ):
         self.address = address
         self.allow_writes = allow_writes
+        self.subscribe_poi = subscribe_poi
         self._timeout = timeout
         self._client: BleakClient | None = None
         self._queue: asyncio.Queue[Update | None] = asyncio.Queue(maxsize=queue_size)
+        self._cmd_queue: asyncio.Queue[CommandResponse] = asyncio.Queue(maxsize=16)
         self._telemetry: Telemetry | None = None
         self._alerts: list[Alert] = []
+        self._pois: list[Poi] = []
         self._telemetry_at: float | None = None
 
     # ---------------------------------------------------------------- state
@@ -125,6 +143,11 @@ class R8W:
     def alerts(self) -> list[Alert]:
         """Currently active detections. Empty list means all clear."""
         return self._alerts
+
+    @property
+    def pois(self) -> list[Poi]:
+        """Most recent nearby cameras and user marks from 15005991."""
+        return self._pois
 
     @property
     def telemetry_age(self) -> float | None:
@@ -166,7 +189,7 @@ class R8W:
 
     @staticmethod
     async def discover(timeout: float = 8.0) -> list[BLEDevice]:
-        """Scan for detectors. They advertise as `R8W@xx`.
+        """Scan for detectors. They advertise as `R8W@xx` or `R8@xx`.
 
         An unpaired R8w does NOT advertise until you put it into pairing
         mode (MENU -> BT Pairing -> MENU), and a paired one stops
@@ -174,7 +197,7 @@ class R8W:
         is usually one of those two, not a broken scan.
         """
         devices = await BleakScanner.discover(timeout=timeout)
-        return [d for d in devices if (d.name or "").upper().startswith("R8W")]
+        return [d for d in devices if (d.name or "").upper().startswith(("R8W", "R8@"))]
 
     # ----------------------------------------------------------- connection
 
@@ -254,6 +277,10 @@ class R8W:
 
         await self._client.start_notify(TELEMETRY_UUID, self._on_telemetry)
         await self._client.start_notify(ALERT_UUID, self._on_alert)
+        if self.subscribe_poi:
+            await self._client.start_notify(POI_UUID, self._on_poi)
+        if self.allow_writes:
+            await self._client.start_notify(READ_CMD_UUID, self._on_cmd_response)
 
     async def disconnect(self) -> None:
         await self._quiet_disconnect()
@@ -318,6 +345,26 @@ class R8W:
         self._alerts = alerts
         self._push(Update("alerts", alerts=alerts))
 
+    def _on_poi(self, _sender, data: bytearray) -> None:
+        try:
+            pois = parse_poi(data)
+        except Exception:
+            return
+        self._pois = pois
+        self._push(Update("poi", pois=pois))
+
+    def _on_cmd_response(self, _sender, data: bytearray) -> None:
+        try:
+            resp = parse_command_response(data)
+        except Exception:
+            return
+        if self._cmd_queue.full():
+            try:
+                self._cmd_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        self._cmd_queue.put_nowait(resp)
+
     def _on_disconnect(self, _client) -> None:
         self._alerts = []
         self._push(None)  # wakes updates() so it can return
@@ -331,9 +378,10 @@ class R8W:
         return parse_alerts(await self.read_raw(ALERT_UUID))
 
     async def read_poi(self) -> list[Poi]:
-        """The stored camera and user-mark database, with coordinates.
-        Read once after connecting; this characteristic does not notify."""
-        return parse_poi(await self.read_raw(POI_UUID))
+        """Nearby cameras and user marks with coordinates (`00 00` when GPS is unlocked)."""
+        pois = parse_poi(await self.read_raw(POI_UUID))
+        self._pois = pois
+        return pois
 
     async def read_device_info(self) -> DeviceInfo:
         info = DeviceInfo()
@@ -354,18 +402,44 @@ class R8W:
 
     # ------------------------------------------------------------- writing
 
-    async def send_command(self, command: str) -> None:
-        """Send one of the Command constants.
+    async def send_command(
+        self,
+        command: str,
+        *,
+        response_timeout: float = 0.5,
+    ) -> list[CommandResponse]:
+        """Send a UTF-8 `BTreq...` command (no CR/LF) and collect 5987b4ef replies.
 
-        Gated behind allow_writes=True because none of these have ever been
-        tested against hardware. If you turn it on and something goes
-        sideways, that is between you and Uniden.
+        Returns any `RDrespACK` / `RDrespNAK` and `RDrpt...` frames received
+        within `response_timeout` seconds. Gated behind `allow_writes=True`.
         """
         if not self.allow_writes:
             raise WritesDisabledError(
-                f"Refusing to send {command!r}: write commands are decompiled "
-                f"but untested. Pass allow_writes=True if you accept that."
+                f"Refusing to send {command!r}: write commands are gated. "
+                f"Pass allow_writes=True to enable."
             )
         if self._client is None or not self._client.is_connected:
             raise RuntimeError("not connected")
-        await self._client.write_gatt_char(WRITE_CMD_UUID, command.encode(), response=False)
+
+        while not self._cmd_queue.empty():
+            try:
+                self._cmd_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
+        await self._client.write_gatt_char(WRITE_CMD_UUID, command.encode("utf-8"), response=False)
+
+        responses: list[CommandResponse] = []
+        deadline = time.monotonic() + response_timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                item = await asyncio.wait_for(self._cmd_queue.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            responses.append(item)
+            if item.ack is False or item.report is not None:
+                break
+        return responses
