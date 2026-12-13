@@ -183,7 +183,7 @@ bluetoothctl
 power on
 agent on                         # 5.82 registers one at startup already,
 default-agent                    # both of these are no-ops now. harmless.
-scan on                          # wait for R8W@.. to appear, note the address
+scan on                          # wait for R8W@.. (or R8@..) to appear, note the address
 scan off                         # single-radio adapters cannot scan and connect at once
 pair E0:00:00:00:23:D4
 ```
@@ -245,7 +245,7 @@ async with R8W("E0:00:00:00:23:D4") as r8:
     await r8.read_raw(uuid)       # for poking at the undecoded characteristics
 
     async for update in r8.updates():
-        ...               # update.kind is "telemetry" or "alerts"
+        ...               # update.kind is "telemetry", "alerts", or "poi" (with subscribe_poi=True)
 ```
 
 `Alert` gives you `band`, `strength` (1-8), `frequency_ghz`, `laser_gun`,
@@ -285,16 +285,16 @@ a half-open link that the next run cannot get past.
 
 ### Writing commands
 
-Mute, user marks and so on exist in the protocol. I have never sent one to
-real hardware, so they are behind a flag:
+Write commands are gated behind `allow_writes=True` (raising
+`WritesDisabledError` otherwise). `Command.MUTE` (`BTreqMUTE:1`),
+`Command.UNMUTE` (`BTreqMUTE:0`), and `Command.add_mute_memory(freq_ghz)`
+(`BTreqMMEM:1,<freqMhzInt>`) are hardware-verified and return
+`CommandResponse` frames (`RDrespACK` / `RDrpt...`) from `5987b4ef`:
 
 ```python
 async with R8W(ADDRESS, allow_writes=True) as r8:
-    await r8.send_command(Command.MUTE)
+    replies = await r8.send_command(Command.MUTE)
 ```
-
-Without `allow_writes=True` you get a `WritesDisabledError`. If you brick a
-$900 radar detector somehow while playing with this, that's not my problem.
 
 Reading mute state needs none of this. The detector reports it in the alert
 packet, so pressing mute on the unit itself shows up in `alert.is_muted`
@@ -313,8 +313,9 @@ of one, and I probably got something wrong somewhere.
   not buying a second one to test edge cases.
 - **One setup.** Pi 4, Trixie, BlueZ 5.82, bleak 3.0.2. Other Linux should
   be fine.
-- **Read-only in practice.** Writes are implemented but untested, see
-  above.
+- **Limited write coverage.** `MUTE`, `UNMUTE`, and `add_mute_memory()`
+  are hardware-verified; user-mark and delete commands are still from
+  decompiled source only.
 - **No idea about other models.** R4W, anything else: the UUIDs and
   formats could be completely different. The decompiled parser has an
   `isI9` flag suggesting shared infrastructure across models, which I
@@ -323,9 +324,9 @@ of one, and I probably got something wrong somewhere.
   undecoded, `scan_count` does not appear to be a count, and alert field 1
   reads `00` in every capture I have. All mentioned in PROTOCOL.md.
 - **The laser path has never seen a real packet.** Nor have the Gatso
-  bands, nor mute codes 3 through 6, nor a populated POI database. Those
-  are implemented from the decompiled source and tested against synthetic
-  input only.
+  bands, mute code 5 (blocked mute), or speed camera (`0x01`) POI records.
+  Mute codes 3, 4, and 6 plus red-light camera (`0x02`) and user-mark
+  (`0x03`) POI records are confirmed on hardware.
 
 If your unit sends something this parser gets wrong, open an issue with the
 raw packet, that field is on every model for exactly this reason. More data
